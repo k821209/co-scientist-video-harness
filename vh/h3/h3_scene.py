@@ -70,13 +70,14 @@ _v2 가 생기거나, 앞 조각을 다시 뽑아 실제 마지막 프레임이 
 · `sparkle` 밝은 점 비율 % — 기준 0.8. 0.16~0.27 깨끗 / 0.61 "안 보임" / 1.13 "심하다"
 · `tailjump` 뒤 40프레임 최대 프레임차 — 기준 14. 1~7 정상 / 12.5 "괜찮음" / 16.1 "거슬린다"
 · 둘 중 하나라도 넘으면 **시드를 밀어 재시도**(기본 2회). 전부 미달이면 **제일 나은 것**을 쓴다.
+· `brightrange` 조각 전체 밝기 최대−최소 — 기준 45. 정상 10~30 / "번쩍거린다" 82~86.
 · `motion` 프레임간 중앙값 — 1.0 미만이면 **경고만**. 정상 2.5~3.0.
 · ★검사 셋 다 '되돌아오는 움직임'과 '중간에 생겼다 사라지는 배경 요소'는 못 잡는다.
   이동하는 씬은 생성 후 필름스트립(f0/f24/f48/f72/f96/f123)을 눈으로 볼 것.
 
 설정 (JSON): krea_ref/krea_prompt 또는 first, w, h, length, seed, args, start_pose,
 shots[{prompt, last_pose | last_prompt | last_image, style, lora, args}],
-검사 완화는 sparkle_max / tailjump_max / motion_min.
+검사 완화는 sparkle_max / tailjump_max / bright_max / motion_min.
 
 **프롬프트는 산문 대신 구조체로도 쓸 수 있다** (prompt_schema.py, 참고 워크플로에서 가져옴).
 산문 `prompt` 는 그대로 계속 동작하고, 아래 필드가 하나라도 있으면 섹션 형식으로 바뀐다:
@@ -135,6 +136,10 @@ GRADE_LOCK = 0.8      # 출력 톤 고정 강도
 SPARKLE_MAX = 0.8
 MOTION_MIN = 1.0      # 미만이면 경고만(자동 폐기 안 함)
 TAILJUMP_MAX = 14.0
+BRIGHT_MAX = 45.0     # 조각 전체 밝기 폭주(최대−최소, 원본 기준). 실측 2026-10-10:
+                      #   정상 10.7~29.6 / 사용자가 "번쩍거린다"고 한 조각 81.5~85.8.
+                      #   기존 셋 중 아무도 이걸 안 본다 — 밝은점은 점의 비율, 끝부분은
+                      #   뒤 40프레임만, 프레임간은 중앙값이라 폭주를 평균으로 지운다.
 CROSSFADE = 0         # ★기본 0. 경계 양쪽이 같은 그림이라 섞을 게 없다.
                       #   실측(158f): 이음매 차 0 → 2.9 / 4 → 6.7 / 8 → 31.2.
 KEEP = ("Keep her face, hairstyle and outfit exactly the same. Keep the background, the lighting, "
@@ -345,6 +350,7 @@ def generate(cfg, out, i, first, last, retries=2, bump=0):
     경로를 만들지 않는다. 스파클이면 시드를 밀어 다시 뽑는다(실측: 0.50~1.6% → 0.2%)."""
     best = None                      # 전부 기준을 못 넘으면 **가장 좋았던 것**을 쓴다
     sp_max, tj_max = gate(cfg, "sparkle_max", SPARKLE_MAX), gate(cfg, "tailjump_max", TAILJUMP_MAX)
+    br_max = gate(cfg, "bright_max", BRIGHT_MAX)
     for k in range(retries + 1):
         cmd = [PY, f"{DOCS}/h3_run.py", "--mode", "i2v", "--image", first,
                "--prompt", shot_prompt(cfg, i),
@@ -366,31 +372,36 @@ def generate(cfg, out, i, first, last, retries=2, bump=0):
         base = os.path.basename(cur)
         sp = float(util("sparkle", "--src", f"{COUT}/{base}").strip())
         tj = float(util("tailjump", "--src", f"{COUT}/{base}").strip())
+        br = float(util("brightrange", "--src", f"{COUT}/{base}").strip())
         print(f"   {time.time()-t0:.0f}초 · 밝은 점 {sp:.2f}% (기준 {sp_max}%) · "
-              f"뒤쪽 최대 변화 {tj:.1f} (기준 {tj_max})")
-        if sp <= sp_max and tj <= tj_max:
+              f"뒤쪽 최대 변화 {tj:.1f} (기준 {tj_max}) · 밝기 폭 {br:.1f} (기준 {br_max})")
+        if sp <= sp_max and tj <= tj_max and br <= br_max:
             mo = float(util("motion", "--src", f"{COUT}/{base}").strip())
             mo_min = gate(cfg, "motion_min", MOTION_MIN)
             if mo < mo_min:
                 print(f"   ⚠ 거의 움직이지 않는다 (프레임간 중앙값 {mo:.2f} < {mo_min}). "
                       f"키프레임이 시작 이미지와 너무 비슷한지 확인할 것 — 자동으로 버리지는 않는다")
             return cur, {"시도": k + 1, "판정": "통과", "밝은점_%": round(sp, 2),
-                         "끝부분_변화": round(tj, 1), "프레임간_중앙값": round(mo, 2)}
+                         "끝부분_변화": round(tj, 1), "밝기_폭": round(br, 1),
+                         "프레임간_중앙값": round(mo, 2)}
         keep = f"{OUT}/{out}_c{i}_rej{k}_00001_.mp4"
         os.replace(cur, keep)
-        score = max(sp / sp_max, tj / tj_max)      # 둘 중 더 나쁜 쪽으로 순위
+        score = max(sp / sp_max, tj / tj_max, br / br_max)   # 셋 중 제일 나쁜 쪽으로 순위
         if best is None or score < best[0]:
-            best = (score, keep, sp, tj)
+            best = (score, keep, sp, tj, br)
         if k < retries:
-            print("   ★" + ("스파클" if sp > sp_max else "끝부분 디졸브") + " — 시드를 밀어 다시")
-    print(f"   ★{retries + 1}번 모두 기준 미달 — 제일 나은 것(밝은점 {best[2]:.2f}% / 뒤쪽 {best[3]:.1f})을 쓴다. "
+            why = ("스파클" if sp > sp_max else
+                   "끝부분 디졸브" if tj > tj_max else "밝기 폭주")
+            print(f"   ★{why} — 시드를 밀어 다시")
+    print(f"   ★{retries + 1}번 모두 기준 미달 — 제일 나은 것"
+          f"(밝은점 {best[2]:.2f}% / 뒤쪽 {best[3]:.1f} / 밝기 폭 {best[4]:.1f})을 쓴다. "
           f"다른 시드로 다시 뽑으려면 --seed-bump 3000")
     os.replace(best[1], f"{OUT}/{out}_c{i}_00001_.mp4")
     cur = chunk_path(out, i)
     mo = float(util("motion", "--src", f"{COUT}/{os.path.basename(cur)}").strip())
     return cur, {"시도": retries + 1, "판정": "기준 미달 — 제일 나은 것",
                  "밝은점_%": round(best[2], 2), "끝부분_변화": round(best[3], 1),
-                 "프레임간_중앙값": round(mo, 2)}
+                 "밝기_폭": round(best[4], 1), "프레임간_중앙값": round(mo, 2)}
 
 
 def graded(out, i, anchor):

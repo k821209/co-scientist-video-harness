@@ -499,6 +499,38 @@ def tailjump(src, tail=40):
     return max(d)
 
 
+def brightrange(src):
+    """조각 전체에서 **프레임 평균 밝기의 최대−최소**. 화면이 통째로 번쩍이는 것을 잡는다.
+
+    이 검사가 왜 따로 필요한가 — 기존 셋 중 **어느 것도 이걸 보지 않는다**:
+      · `sparkle` 은 밝은 '점'의 비율이라 화면 전체가 균일하게 밝아지면 안 걸린다
+      · `tailjump` 은 **뒤 40프레임**만 본다. 폭주가 중간이면 못 본다
+      · `motion` 은 **중앙값**이라 소수 프레임의 폭주를 평균으로 지운다
+
+    실측(2026-10-10, scene5 카페 3조각 × 2 arm):
+
+        조각   원본(톤고정 전)      톤고정 후
+        c1     24.5 / 25.7         9.0 / 8.6
+        c2     29.6 / 10.7        13.4 / 4.0
+        c3     85.8 / 81.5        53.8 / 56.9     ← 사용자가 "화면 번쩍거린다"고 지적
+
+    c3 는 밝기가 84 → 166 까지 치솟았다 끝에서 80 으로 급락한다. grade_lock 이 분위수로
+    눌러 54 까지 줄이지만 **계단과 끝의 급락은 남는다** — 톤고정은 느린 표류를 잡는
+    장치지 폭주를 고치는 장치가 아니다.
+
+    ★기준은 **원본** 기준이다. 재시도 판정이 톤고정 **전**에 돌기 때문이다(그래야 나쁜
+     조각을 버리고 다시 뽑을 수 있다). 정상 10~30 과 불량 81~86 사이가 넓어 45 로 가른다.
+     톤고정 후 파일을 직접 잴 때는 25 쯤이 같은 선이다.
+    """
+    c = av.open(src)
+    g = [float(f.to_ndarray(format="rgb24").astype(np.float32).mean())
+         for f in c.decode(video=0)]
+    c.close()
+    r = max(g) - min(g)
+    print(f"{r:.2f}")
+    return r
+
+
 def motion(src):
     """프레임 간 변화의 **중앙값** — 조각이 실제로 움직이는지. 실측(2026-09-25):
     카페 씬 정상 2.46~3.03 / park 씬(키프레임 3장이 서로 비슷해 거의 정지) 0.31~0.88."""
@@ -917,7 +949,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("cmd", choices=["last", "concat", "probe", "drift", "lipsync", "mouthstrip", "split", "hmatch",
                                    "anchor", "gradelock", "grade", "lcmax", "sparkle", "tailjump",
-                                   "motion"])
+                                   "motion", "brightrange"])
     p.add_argument("--src", action="append", default=[])
     p.add_argument("--dst")
     p.add_argument("--ref")
@@ -968,6 +1000,8 @@ if __name__ == "__main__":
         gradelock(a.src[0], a.dst, a.anchor, a.strength, a.smooth, a.keep_audio, a.detail)
     elif a.cmd == "motion":
         motion(a.src[0])
+    elif a.cmd == "brightrange":
+        brightrange(a.src[0])
     elif a.cmd == "tailjump":
         tailjump(a.src[0])
     elif a.cmd == "sparkle":
