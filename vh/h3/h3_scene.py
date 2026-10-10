@@ -78,6 +78,19 @@ _v2 가 생기거나, 앞 조각을 다시 뽑아 실제 마지막 프레임이 
 shots[{prompt, last_pose | last_prompt | last_image, style, lora, args}],
 검사 완화는 sparkle_max / tailjump_max / motion_min.
 
+**프롬프트는 산문 대신 구조체로도 쓸 수 있다** (prompt_schema.py, 참고 워크플로에서 가져옴).
+산문 `prompt` 는 그대로 계속 동작하고, 아래 필드가 하나라도 있으면 섹션 형식으로 바뀐다:
+
+    씬 수준:  subjects[{definition, retention, picture}] · soundscape · music
+    조각 수준: summary · description · soundscape · music   (뒤 둘은 씬 값을 덮어씀)
+
+핵심은 `subjects`다. 인물 정의와 **유지 조건(retention)을 씬에 한 번만** 쓰면 모든 조각의
+프롬프트에 자동으로 들어간다. ⑨와 "조각마다 의상 재명시"가 필요했던 이유가 조각마다 손으로
+다시 썼기 때문이고, 다시 쓰지 않는 것은 빠뜨릴 수가 없다.
+
+길이는 **17k+5** 여야 한다(124, 141, 158, … 362). h3_spec.frames_for(초) 로 구하면 되고,
+아니면 경고와 함께 올림된다.
+
 사용:
     h3_scene.py boundaries --shots run.json --out run
     h3_scene.py chunk --shots run.json --out run --n 1 --first <png> --last <png> [--blur-first 8]
@@ -86,6 +99,10 @@ shots[{prompt, last_pose | last_prompt | last_image, style, lora, args}],
 결과: `<out>_c<i>_00001_.mp4`(원본) · `<out>_c<i>_GL.mp4`(톤 고정) · `<out>_all.mp4`(이어붙임)
 """
 import argparse, hashlib, json, os, shutil, subprocess, sys, time
+
+# 옆에 있는 형제 모듈 (스크립트로 실행되므로 이 디렉토리가 sys.path[0] 이다)
+import h3_spec
+import prompt_schema
 
 # ── machine config: environment only, never hardcoded (vh convention, VH_*) ──
 #   VH_H3_HOME        host dir ComfyUI reads/writes: <HOME>/input, <HOME>/output   (required)
@@ -263,8 +280,23 @@ def endpoints(cfg, i):
     b = cfg["shots"][i].get("last_pose")
     s = ""
     if a: s += f" The clip starts with this exact state: {a}"
-    if b: s += f" By the last frame she must be in this exact state: {b}"
+    # "she" 를 쓰지 않는다 — 대상이 사람이 아니거나 여럿일 수 있고, 이 문장은 씬 설정이
+    # 무엇을 담든 그대로 붙는다.
+    if b: s += f" By the last frame the subject must be in this exact state: {b}"
     return s
+
+
+def shot_prompt(cfg, i):
+    """조각 i 의 프롬프트 한 줄.
+
+    구조체 필드(subjects / summary / description / soundscape / music)가 있으면 섹션
+    형식으로 짓고, 없으면 기존 산문 `prompt` 를 그대로 쓴다. 두 경로 모두 양 끝 상태
+    꼬리는 똑같이 붙는다.
+    """
+    tail = endpoints(cfg, i)
+    if prompt_schema.is_structured(cfg, i):
+        return prompt_schema.build_shot(cfg, i, tail=tail)
+    return cfg["shots"][i]["prompt"] + tail
 
 
 def shot_args(cfg, i):
@@ -315,7 +347,7 @@ def generate(cfg, out, i, first, last, retries=2, bump=0):
     sp_max, tj_max = gate(cfg, "sparkle_max", SPARKLE_MAX), gate(cfg, "tailjump_max", TAILJUMP_MAX)
     for k in range(retries + 1):
         cmd = [PY, f"{DOCS}/h3_run.py", "--mode", "i2v", "--image", first,
-               "--prompt", cfg["shots"][i]["prompt"] + endpoints(cfg, i),
+               "--prompt", shot_prompt(cfg, i),
                "--out", f"{out}_c{i}", "--w", str(cfg.get("w", 768)), "--h", str(cfg.get("h", 1152)),
                "--length", str(cfg.get("length", DEFAULT_LEN)),
                "--seed", str(int(cfg.get("seed", 777)) + i + bump + k * 1000)]
@@ -395,9 +427,20 @@ def need_container():
 
 def load(path):
     cfg = json.load(open(path, encoding="utf-8"))
-    L = cfg.get("length", DEFAULT_LEN)
-    if L < 124 or (L - 124) % 17:
-        print(f"★length={L} 는 학습 범위 밖 (124~362, 17 단위)")
+
+    # 길이: 17k+5 로 맞춘다. 전에는 경고만 하고 틀린 값을 그대로 넘겼는데, 그러면
+    # 다섯 조각을 다 만들고 나서야 어긋난 걸 알게 된다. 여기서 고쳐 두고 알린다.
+    L = int(cfg.get("length", DEFAULT_LEN))
+    cfg["length"] = h3_spec.check_length(L)
+    if not (h3_spec.LEN_MIN <= cfg["length"] <= h3_spec.LEN_MAX):
+        print(f"★length={cfg['length']} 는 학습 범위 밖 "
+              f"({h3_spec.LEN_MIN}~{h3_spec.LEN_MAX})")
+
+    # 구조체 프롬프트를 쓰면서 빈 칸이 있으면 **돌리기 전에** 알린다. 막지는 않는다 —
+    # 비어 있는 게 맞는 경우가 있다.
+    if any(prompt_schema.is_structured(cfg, i) for i in range(len(cfg.get("shots", [])))):
+        for m in prompt_schema.missing(cfg):
+            print(f"주의: {m}")
     return cfg
 
 
@@ -454,7 +497,7 @@ def cmd_chunk(a):
     emit({"cmd": "chunk", "n": a.n, "i": i, "raw": raw, "graded": gl,
           "metrics": metrics, "first": f"{IN}/{first}", "last": f"{IN}/{last}" if last else None,
           "seed": int(cfg.get("seed", 777)) + i + a.seed_bump,
-          "prompt": cfg["shots"][i]["prompt"] + endpoints(cfg, i)})
+          "prompt": shot_prompt(cfg, i)})
 
 
 def cmd_join(a):

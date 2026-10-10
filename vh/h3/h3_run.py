@@ -14,6 +14,8 @@ MiniMax-H3 실행 스크립트 (ComfyUI, VH_H3_COMFY_HOST — default :8189)
 """
 import argparse, json, sys, time, urllib.request
 
+import h3_spec    # 형제 모듈: 프레임 수 17k+5 규칙 등 모델의 형식 제약
+
 
 def _detect_env():
     """(python_bin, docs_dir): VH_H3_PYTHON (default: this interpreter) and the
@@ -228,8 +230,23 @@ def build(a):
             nid = str(30 + i)
             wf[nid] = {"class_type": "LoadImage", "inputs": {"image": fn}}
             cond[f"ref_images.ref_image_{i}"] = [nid, 0]
-        if not refs:
-            print("참조 이미지 없음 → 사실상 t2v", file=sys.stderr)
+
+        # 참조 영상/오디오도 같은 Autogrow 규칙을 따른다 — 접두사만 다르다.
+        # 영상 참조는 동작·카메라를, 오디오 참조는 목소리·음색을 가져온다. 이미지 참조가
+        # 못 고정하는 축이라, 조각 사이에 움직임이나 목소리가 튀면 여기를 쓴다.
+        for i, fn in enumerate(a.ref_video or []):
+            nid = str(40 + i)
+            wf[nid] = {"class_type": "VHS_LoadVideo", "inputs": {
+                "video": fn, "force_rate": 0, "custom_width": 0, "custom_height": 0,
+                "frame_load_cap": 0, "skip_first_frames": 0, "select_every_nth": 1}}
+            cond[f"ref_videos.ref_video_{i}"] = [nid, 0]
+        for i, fn in enumerate(a.ref_audio or []):
+            nid = str(45 + i)
+            wf[nid] = {"class_type": "LoadAudio", "inputs": {"audio": fn}}
+            cond[f"ref_audios.ref_audio_{i}"] = [nid, 0]
+
+        if not (refs or a.ref_video or a.ref_audio):
+            print("참조 없음 → 사실상 t2v", file=sys.stderr)
         wf["10"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond}
 
     wf.update({
@@ -329,7 +346,11 @@ def main():
     p.add_argument("--out", default="h3_out")
     p.add_argument("--w", type=int, default=768)
     p.add_argument("--h", type=int, default=1024, help="세로 3:4=1024, 9:16=1344, 1:1=768")
-    p.add_argument("--length", type=int, default=124, help="24fps 프레임 수. 학습범위 124~362, 17단위")
+    p.add_argument("--length", type=int, default=h3_spec.DEFAULT_LEN,
+                   help="24fps 프레임 수. **17k+5** 여야 한다(124·141·158…362). "
+                        "아니면 경고와 함께 올림된다. --seconds 로 대신 줄 수 있다")
+    p.add_argument("--seconds", type=float, default=None,
+                   help="길이를 초로. 17k+5 프레임으로 올림해 --length 를 대신한다")
     p.add_argument("--steps", type=int, default=0,
                    help="0=모드별 기본(i2v/fl2v 4, ref2v 6). --no-lora 면 20")
     p.add_argument("--seed", type=int, default=12345)
@@ -398,6 +419,10 @@ def main():
     p.add_argument("--style-strength", type=float, default=1.0)
     p.add_argument("--ref", action="append",
                    help="ref2v 추가 참조 이미지. 여러 번 지정 가능 (최대 9장)")
+    p.add_argument("--ref-video", action="append",
+                   help="ref2v 참조 영상 (input/ 기준). 동작·카메라를 가져온다")
+    p.add_argument("--ref-audio", action="append",
+                   help="ref2v 참조 오디오 (input/ 기준). 목소리·음색을 가져온다")
     # 업스케일 (재샘플링). w/h 미지정시 각각 2배.
     # 업스케일은 선택. 지글거림 잡을 때 --upscale 만 붙이면 되고 크기는 1.5x 로 자동.
     # 배경이 다시 그려지므로 배경이 중요한 컷엔 쓰지 말 것.
@@ -432,6 +457,19 @@ def main():
                    help="max 는 짧은 변 2048 로 정체성 보존이 좋지만 몇 배 느리다")
     p.add_argument("--spectrum", action="store_true", help="스텝 건너뛰기 가속 (steps>5일 때만)")
     a = p.parse_args()
+
+    # 길이: --seconds 가 있으면 그걸로, 없으면 준 --length 를 17k+5 로 맞춘다.
+    # 조용히 고치지 않는다 — 5.0초를 의도했는데 5.2초가 나오는 것은 알아야 할 일이다.
+    if a.seconds is not None:
+        a.length = h3_spec.frames_for(a.seconds)
+        print(f"길이 {a.seconds}초 → {a.length}프레임", file=sys.stderr)
+    else:
+        a.length = h3_spec.check_length(a.length)
+    if not h3_spec.in_range(a.length):
+        print(f"주의: length={a.length} 는 학습 범위 밖 "
+              f"({h3_spec.LEN_MIN}~{h3_spec.LEN_MAX}, "
+              f"{h3_spec.seconds_for(h3_spec.LEN_MIN):.1f}~"
+              f"{h3_spec.seconds_for(h3_spec.LEN_MAX):.1f}초)", file=sys.stderr)
 
     if a.mode == "t2v":
         a.mode = "ref2v"
