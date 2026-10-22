@@ -83,6 +83,28 @@ STYLE_DEFAULT_CHAIN = ["hm"]
 # 강도는 각 저자 권장값. 측정치는 아나운서 프롬프트 기준 평균절대차(0~255).
 # 프리셋 등록: (파일, 강도, 목적, 언제 쓰나, 주의사항)
 # 강도는 저자 권장 또는 실측 후 최적치. --style-strength 로 덮어쓸 수 있다.
+# --- 캐릭터 교체 (character swap) -------------------------------------------
+# akatz-ai/MiniMax-H3-Character-Swap-LoRA v1.5. --ref-video 속 인물을 --swap 이미지의
+# 캐릭터로 바꾼다. 실측 2026-10-16~21:
+#   * 프롬프트에서 **바꿀 사람을 지목하지 않으면 교체가 조용히 안 된다** (출력 = 소스 그대로,
+#     에러도 경고도 없다). --swap-target 이 그 자리다.
+#   * 터보 8스텝에서도 동작한다(초기엔 터보가 범인인 줄 알았으나 분리 실험으로 기각).
+#     기본은 저자 워크플로의 20스텝/res_multistep 로 둔다 — 보수적이고 검증된 쪽.
+#   * 해상도에 따라 의상이 ref 것으로 바뀌기도, 소스 것이 유지되기도 한다(768p 는 소스 유지).
+SWAP_LORA = "minimax_h3/h3_character_swap_v1.5.safetensors"
+SWAP_LORA_V1 = "minimax_h3/h3_character_swap_pro4500_1000.safetensors"  # 비교용 구버전
+SWAP_PROMPT = (
+    "Replace only {target} in <Video 1> with the character in <Picture 1>. "
+    "Keep the replacement character's identity, outfit, and art style from <Picture 1>. "
+    "Preserve the source video's camera, framing, background, lighting, objects, "
+    "and all other people. Match the selected person's position, scale, pose, and "
+    "movement throughout the clip. Do not show the reference sheet or its background."
+)
+# FastVideo FastH3-Omni (증류본). ComfyUI 0.42 이상에서만 동작한다 — comfyui-h3 는
+# 0.33.4 고정(SageAttention aarch64 제약)이라 **이 컨테이너에서는 못 쓴다.**
+# 실측상 기존 베이스+터보 8스텝보다 느려서(177초/스텝 vs 119초) 지금은 보류.
+DIT_FASTH3 = "fasth3_omniref_8step_pruned_int8_convrot.safetensors"
+
 STYLE_PRESETS = {
     # 이름   파일 · 강도 · 목적 · 사용 시점 · 주의
     "hm":     ("minimax_h3/HMNSFW-AIO-V2.5.safetensors", 0.7,
@@ -148,7 +170,7 @@ VAE_AUDIO = "minimax_h3_audio_vae_fp32.safetensors"
 
 def build(a):
     i2v = a.mode == "i2v"
-    dit = DIT_I2V if i2v else DIT_REF
+    dit = getattr(a, "dit", None) or (DIT_I2V if i2v else DIT_REF)
     wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": dit, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": ENCODER, "type": "minimax", "device": "default"}},
@@ -342,7 +364,7 @@ def main():
                    help="i2v=첫프레임(fl2va) / ref2v,t2v=참조(ref2va)")
     p.add_argument("--image", help="첫 프레임 파일명 (input/ 기준). i2v 필수")
     p.add_argument("--last-image", help="마지막 프레임 (선택)")
-    p.add_argument("--prompt", required=True)
+    p.add_argument("--prompt", help="--swap 을 쓰면 생략 가능 (저자 템플릿이 들어간다)")
     p.add_argument("--out", default="h3_out")
     p.add_argument("--w", type=int, default=768)
     p.add_argument("--h", type=int, default=1024, help="세로 3:4=1024, 9:16=1344, 1:1=768")
@@ -378,6 +400,21 @@ def main():
     p.add_argument("--sampler", default="euler")
     p.add_argument("--no-lora", action="store_true", help="4스텝 LoRA 끄기 (20스텝 권장)")
     p.add_argument("--lora-strength", type=float, default=1.0)
+    p.add_argument("--dit", default=None, metavar="FILE",
+                   help="DiT 교체. 예: " + DIT_FASTH3 + " (ComfyUI 0.42+ 필요)")
+    p.add_argument("--fasth3", action="store_true",
+                   help="FastH3-Omni 증류본: DiT 교체 + 8스텝 + shift 12/3 + PDD·터보 끔. "
+                        "comfyui-h3(0.33.4)에서는 샘플링이 실패한다 — 0.42+ 서버에서만.")
+    p.add_argument("--swap", metavar="CHAR_IMG",
+                   help="캐릭터 교체. --ref-video 속 인물을 이 이미지의 캐릭터로 바꾼다. "
+                        "검증된 조합을 한 번에 건다: ref2v + 캐릭터 LoRA 1.0 + 터보 OFF + "
+                        "20스텝 + res_multistep + PDD OFF + 저자 프롬프트.")
+    p.add_argument("--swap-target", default="the person in the foreground", metavar="DESC",
+                   help="--swap 에서 바꿀 사람을 지목하는 영어 구. 예: "
+                        "'the blonde woman in the dark green dress'. "
+                        "★지목이 없거나 모호하면 교체가 조용히 일어나지 않는다.")
+    p.add_argument("--swap-lora", default=None, metavar="FILE",
+                   help="--swap 이 쓸 LoRA. 기본 v1.5, 구버전 비교는 " + SWAP_LORA_V1)
     p.add_argument("--turbo-lora", default=None,
                    help="turbo LoRA override (예: minimax_h3_taomate_3step_lora_avg_rank_19_bf16.safetensors)")
     # PDD Acc 는 ref2v/t2v 기본 경로다. nfe4 가 nfe8 과 사실상 동일한 결과를
@@ -470,6 +507,49 @@ def main():
               f"({h3_spec.LEN_MIN}~{h3_spec.LEN_MAX}, "
               f"{h3_spec.seconds_for(h3_spec.LEN_MIN):.1f}~"
               f"{h3_spec.seconds_for(h3_spec.LEN_MAX):.1f}초)", file=sys.stderr)
+
+    # --fasth3 / --swap: 검증된 조합을 한꺼번에 건다. 사용자가 명시한 값은 덮지 않는다.
+    if a.fasth3:
+        if not a.dit:
+            a.dit = DIT_FASTH3
+        if a.mode == "i2v" and not a.swap:   # --swap 은 아래에서 ref2v 로 바꾼다
+            p.error("--fasth3 는 ref2va 증류본입니다 (--mode ref2v)")
+        if a.steps == 0:
+            a.steps = 8
+        if a.pdd is None:
+            a.pdd = False
+        if a.turbo_lora is None:
+            a.no_lora = True
+        if a.shift == 5.0:
+            a.shift = 12.0
+        if a.shift_audio is None:
+            a.shift_audio = 3.0
+    if a.swap:
+        a.mode = "ref2v"
+        if not a.ref_video:
+            p.error("--swap 에는 소스 영상이 필요합니다: --ref-video <mp4> (24fps, 한 컷)")
+        a.ref = [a.swap] + [r for r in (a.ref or []) if r != a.swap]   # <Picture 1> 로
+        if a.turbo_lora is None:
+            a.no_lora = True          # 터보 OFF (저자 워크플로 기본)
+        if a.pdd is None:
+            a.pdd = False
+        if a.steps == 0:
+            a.steps = 8 if a.fasth3 else 20
+        if a.sampler == "euler":
+            a.sampler = "res_multistep"
+        if not a.style and not a.style_lora:
+            a.style_lora = a.swap_lora or SWAP_LORA
+            a.style_strength = 1.0
+        if not a.prompt or a.prompt == "-":
+            a.prompt = SWAP_PROMPT.format(target=a.swap_target)
+        print("[swap] %s -> %s | %s | %d steps %s/%s turbo=%s" % (
+            a.ref_video[0], a.swap, a.style_lora, a.steps, a.sampler, a.scheduler,
+            "off" if a.no_lora else a.turbo_lora), flush=True)
+    elif a.swap_lora:
+        p.error("--swap-lora 는 --swap 과 같이 씁니다")
+
+    if not a.prompt:
+        p.error("--prompt 가 필요합니다 (--swap 을 쓰면 생략 가능)")
 
     if a.mode == "t2v":
         a.mode = "ref2v"
