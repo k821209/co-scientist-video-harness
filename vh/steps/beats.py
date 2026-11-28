@@ -63,7 +63,14 @@ FONT_INDEX = 1
 
 @dataclass
 class Beat:
-    """One narration unit and the picture that carries it."""
+    """One narration unit and the picture that carries it.
+
+    `audio` exists for the one beat that speaks for itself: an LTX anchor clip
+    generates its voice together with its lips, so synthesizing a second voice
+    over it would fight the mouth. Point `audio` at that clip's audio and the
+    beat's length comes from the file instead of from edge-tts; everything
+    downstream is unchanged. `text` stays required — it is the transcript, and
+    the copy lints and `narration_match` still read it."""
     id: str
     kind: str                 # "gfx" (card png) | "clip" (video) | "photo" (still)
     text: str                 # VO script for this beat
@@ -72,6 +79,22 @@ class Beat:
     caption: str | None = None
     credit: str | None = None
     eyecatch: bool = False    # big centred punch text (cold open)
+    audio: str | None = None  # this file IS the beat's voice — no TTS is run
+    pad: float | None = None  # hold after the voice, overriding pad_gfx/pad_clip
+    eyecatch_y: float | None = None   # band top as a fraction of H (default .63)
+
+    # Episode files still unpack a beat positionally, so a Beat keeps reading
+    # like the 7-tuple it replaced — the fields added after `credit` are
+    # keyword-only by convention and stay out of this.
+    _TUPLE = ("id", "kind", "text", "visual", "at", "caption", "credit")
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return tuple(getattr(self, f) for f in self._TUPLE)[i]
+        return getattr(self, self._TUPLE[i])
+
+    def __len__(self):
+        return len(self._TUPLE)
 
     @classmethod
     def coerce(cls, b) -> "Beat":
@@ -119,7 +142,7 @@ def _file_sig(path, *, prefer_hash: bool = True) -> str:
 
 def _seg_fingerprint(b: "Beat", sd: float, ov_path, *, gfx, clips, precrop,
                      fps: int, canvas, encode_args, vo_path=None,
-                     ref=None, window=None) -> str:
+                     refs=None) -> str:
     """Everything that determines a segment's pixels — so an unchanged beat can
     be skipped on a rebuild (reuse_segments). Covers: the beat's timing (sd, from
     its VO length), the source file (card png / photo by content hash, clip by
@@ -138,10 +161,9 @@ def _seg_fingerprint(b: "Beat", sd: float, ov_path, *, gfx, clips, precrop,
         parts.append("precrop=" + precrop.get(b.visual, ""))
     if vo_path is not None:
         parts.append("vo=" + _file_sig(vo_path))
-    if ref is not None:                 # reference video inside a card window
-        rsrc, rat = (ref if isinstance(ref, (tuple, list)) else (ref, 0.0))
-        parts.append("ref=" + _file_sig(rsrc, prefer_hash=False) + f"@{float(rat or 0.0)}")
-        parts.append("win=" + ",".join(map(str, window or [])))
+    for wn, rect, rsrc, rat in (refs or []):   # videos inside this card's windows
+        parts.append(f"ref[{wn}]=" + _file_sig(rsrc, prefer_hash=False) + f"@{rat}")
+        parts.append(f"win[{wn}]=" + ",".join(map(str, rect or [])))
     try:
         parts.append("ov=" + hashlib.sha1(pathlib.Path(ov_path).read_bytes()).hexdigest())
     except OSError:
@@ -170,10 +192,13 @@ def _overlay(beat: Beat, path, w: int, h: int, accent, font_bold, font_regular):
         d.text((46, h - 85), beat.credit, font=f, fill=(226, 224, 236))
 
     if beat.caption and beat.eyecatch:
-        d.rectangle([0, int(h * 0.63), w, int(h * 0.762)], fill=(0, 0, 0, 125))
-        centred(w // 2, int(h * 0.655), beat.caption, fb(78), (246, 242, 250))
-        d.rounded_rectangle([w // 2 - 90, int(h * 0.735), w // 2 + 90,
-                             int(h * 0.735) + 12], radius=6, fill=accent)
+        ey = 0.63 if beat.eyecatch_y is None else float(beat.eyecatch_y)
+        top = int(h * ey)
+        band = int(h * 0.132)
+        d.rectangle([0, top, w, top + band], fill=(0, 0, 0, 125))
+        centred(w // 2, top + int(h * 0.025), beat.caption, fb(78), (246, 242, 250))
+        d.rounded_rectangle([w // 2 - 90, top + int(h * 0.105), w // 2 + 90,
+                             top + int(h * 0.105) + 12], radius=6, fill=accent)
     elif beat.caption:
         f = fb(44)
         l, t, r, b = d.textbbox((0, 0), beat.caption, font=f)
@@ -271,11 +296,18 @@ def build_beat_short(
     ref_video = ref_video or {}
     beats = [Beat.coerce(b) for b in beats]
 
+    def _pad_of(b):
+        """이 비트가 목소리 뒤에 버티는 시간. Beat.pad 가 있으면 그것이 이긴다."""
+        if b.pad is not None:
+            return b.pad
+        return pad_gfx if b.kind == "gfx" else pad_clip
+
     # Window rectangles come from each card's sidecar (written by Card.save), so
     # the renderer and the assembler never share coordinates in code.
     windows: dict = {}
+    card_windows: dict = {}
     card_draws_source: set = set()
-    for name in {*ref_video, *(b.visual for b in beats if b.kind == "gfx")}:
+    for name in {*(b.visual for b in beats if b.kind == "gfx")}:
         sc = gfx / f"{name}.windows.json"
         if not sc.exists():
             continue
@@ -286,6 +318,7 @@ def build_beat_short(
         if data.pop("_reserved_bottom", None):
             # The card drew its own bottom source line (cardkit Card.source).
             card_draws_source.add(name)
+        card_windows[name] = data
         windows.update(data)
     missing = [n for n in ref_video if n not in windows]
     if missing:
@@ -293,6 +326,21 @@ def build_beat_short(
             f"ref_video names with no window: {missing}. Draw the window with "
             f"cardkit Card.window('<name>', x, y, w, h) and save the card — that "
             f"writes <card>.windows.json next to the PNG in {gfx}.")
+
+    def _refs_for(card):
+        """[(rect, clip, in-point)] for every window of `card` that has a clip.
+
+        Keyed by WINDOW name, so the long-standing convention (one window named
+        after its card) keeps working untouched and a second window just needs a
+        second `ref_video` entry."""
+        out = []
+        for wn, rect in (card_windows.get(card) or {}).items():
+            r = ref_video.get(wn)
+            if r is None:
+                continue
+            src, at = (r if isinstance(r, (tuple, list)) else (r, 0.0))
+            out.append((wn, rect, str(src), float(at or 0.0)))
+        return out
 
     # Per-segment reuse cache: {beat_id: input-fingerprint} from the last build.
     cache_path = wd / ".seg_cache.json"
@@ -336,6 +384,20 @@ def build_beat_short(
             print(f"            {w['sentence'][:90]}")
     for b in beats:
         mp3 = wd / "vo" / f"{b.id}.mp3"
+        if b.audio:
+            # The beat speaks for itself (an LTX/H3 anchor clip generates voice
+            # and lips together). Take its audio as this beat's VO instead of
+            # synthesizing a second voice over the same mouth.
+            key = "audio:" + _file_sig(b.audio)
+            if reuse_vo and mp3.exists() and prev_vo.get(b.id) == key:
+                new_vo[b.id] = key
+                continue
+            if not pathlib.Path(b.audio).exists():
+                raise FileNotFoundError(f"{b.id}: audio={b.audio!r} not found")
+            _run(["-i", str(b.audio), "-vn", "-ar", "48000", "-ac", "2", str(mp3)])
+            _run(["-i", str(mp3), "-ar", "48000", str(mp3.with_suffix(".wav"))])
+            new_vo[b.id] = key
+            continue
         key = hashlib.sha1(
             "\x1e".join([b.text or "", voice, rate]).encode("utf-8")).hexdigest()
         if reuse_vo and mp3.exists() and prev_vo.get(b.id) == key:
@@ -354,7 +416,7 @@ def build_beat_short(
         beat_rows, total = [], 0.0
         for b in beats:
             vd = _dur(wd / "vo" / f"{b.id}.mp3")
-            sd = round(vd + (pad_gfx if b.kind == "gfx" else pad_clip), 3)
+            sd = round(vd + _pad_of(b), 3)
             beat_rows.append({"bid": b.id, "kind": b.kind, "vo": round(vd, 3),
                               "seg": sd,
                               "lint": lint_vo(b.text or "") if lint_script else []})
@@ -370,7 +432,7 @@ def build_beat_short(
     for b in beats:
         vo = wd / "vo" / f"{b.id}.mp3"
         vd = _dur(vo)
-        sd = round(vd + (pad_gfx if b.kind == "gfx" else pad_clip), 3)
+        sd = round(vd + _pad_of(b), 3)
         nf = int(sd * fps)
         ob = b
         if b.kind == "gfx" and b.credit and b.visual in card_draws_source:
@@ -388,8 +450,7 @@ def build_beat_short(
 
         fp = _seg_fingerprint(b, sd, ov, gfx=gfx, clips=clips, precrop=precrop,
                               fps=fps, canvas=(W, H), encode_args=config.encode_args(),
-                              vo_path=vo, ref=ref_video.get(b.visual),
-                              window=windows.get(b.visual))
+                              vo_path=vo, refs=_refs_for(b.visual))
         if reuse_segments and seg.exists() and prev_cache.get(b.id) == fp:
             new_cache[b.id] = fp
             reused += 1
@@ -397,46 +458,53 @@ def build_beat_short(
             continue
 
         if b.kind == "gfx":
-            win = windows.get(b.visual)
-            ref = ref_video.get(b.visual)
-            if win and ref:
-                # Reference video INSIDE the card's window. No camera move (a
-                # zoompan would drag the window off its drawn frame), the clip is
-                # fitted whole (decrease+pad) and NOT precropped: unlike a
-                # full-screen quote, a broadcaster's burnt-in caption doesn't
+            refs = _refs_for(b.visual)
+            if refs:
+                # Reference video INSIDE the card's windows. No camera move (a
+                # zoompan would drag the windows off their drawn frames), each
+                # clip is fitted whole (decrease+pad) and NOT precropped: unlike
+                # a full-screen quote, a broadcaster's burnt-in caption doesn't
                 # collide with our layout here, and cropping it half-away looks
                 # worse AND removes the channel logo that shows where the quote
                 # came from.
-                rx, ry, rw, rh = win
-                rsrc, rat = (ref if isinstance(ref, (tuple, list)) else (ref, 0.0))
-                rat = float(rat or 0.0)
-                have = _dur(rsrc) - rat
-                assert have >= sd - 0.05, (
-                    f"{b.id}: reference video {pathlib.Path(str(rsrc)).name!r} has "
-                    f"{have:.2f}s left after in-point {rat}s but the window must run "
-                    f"{sd:.2f}s — grab a longer source (~75s) or pick an earlier "
-                    f"in-point.")
-                # The opposite direction used to pass silently: a source much
-                # longer than the beat renders only its head, so a GENERATED
-                # diagram whose payoff lands at the end never reaches the screen
-                # (that shipped in several episodes). A quoted broadcast clip is
-                # legitimately long, hence a warning, not an assert.
-                if have > sd * 2:
-                    print(f"[beats] {b.id}: reference "
-                          f"{pathlib.Path(str(rsrc)).name!r} has {have:.1f}s after "
-                          f"the in-point but the window only shows {sd:.1f}s "
-                          f"({sd / have * 100:.0f}%) — the last {have - sd:.1f}s never "
-                          f"render. Fine for a quoted clip; if this is a generated "
-                          f"diagram, match its framerate/length to the beat "
-                          f"(fps = frames / {sd:.1f}s).")
-                vf = (f"[1:v]scale={rw}:{rh}:force_original_aspect_ratio=decrease,"
-                      f"pad={rw}:{rh}:(ow-iw)/2:(oh-ih)/2:color=0x08080a,"
-                      f"setsar=1,fps={fps}[win];"
-                      f"[0:v][win]overlay={rx}:{ry}[base];"
-                      f"[base][2:v]overlay=0:0,fps={fps}[v]")
-                _run(["-loop", "1", "-i", str(gfx / f"{b.visual}.png"),
-                      "-ss", str(rat), "-t", str(sd), "-i", str(rsrc), "-i", ov,
-                      "-filter_complex", vf, "-map", "[v]", "-t", str(sd), "-an",
+                #
+                # N windows, not one: an anchor beat puts the speaking anchor in
+                # the top window while the bottom one still carries its diagram,
+                # so the windows are overlaid in turn — input i+1 into window i.
+                ins, chains, last = [], [], "[0:v]"
+                for i, (wn, (rx, ry, rw, rh), rsrc, rat) in enumerate(refs, start=1):
+                    have = _dur(rsrc) - rat
+                    assert have >= sd - 0.05, (
+                        f"{b.id}: window {wn!r} plays {pathlib.Path(rsrc).name!r}, "
+                        f"which has {have:.2f}s left after in-point {rat}s — but the "
+                        f"window must run {sd:.2f}s. Grab a longer source or pick an "
+                        f"earlier in-point. (An ANCHOR clip must be pad_gfx longer "
+                        f"than its own audio; see news_5050/anchor.prepare.)")
+                    # The opposite direction used to pass silently: a source much
+                    # longer than the beat renders only its head, so a GENERATED
+                    # diagram whose payoff lands at the end never reaches the
+                    # screen (that shipped in several episodes). A quoted
+                    # broadcast clip is legitimately long, hence a warning.
+                    if have > sd * 2:
+                        print(f"[beats] {b.id}: window {wn!r} source "
+                              f"{pathlib.Path(rsrc).name!r} has {have:.1f}s after the "
+                              f"in-point but only {sd:.1f}s show "
+                              f"({sd / have * 100:.0f}%) — the last {have - sd:.1f}s "
+                              f"never render. Fine for a quoted clip; if this is a "
+                              f"generated diagram, match its framerate/length to the "
+                              f"beat (fps = frames / {sd:.1f}s).")
+                    ins += ["-ss", str(rat), "-t", str(sd), "-i", rsrc]
+                    chains.append(
+                        f"[{i}:v]scale={rw}:{rh}:force_original_aspect_ratio=decrease,"
+                        f"pad={rw}:{rh}:(ow-iw)/2:(oh-ih)/2:color=0x08080a,"
+                        f"setsar=1,fps={fps}[w{i}]")
+                    chains.append(f"{last}[w{i}]overlay={rx}:{ry}[b{i}]")
+                    last = f"[b{i}]"
+                nov = len(refs) + 1          # the overlay PNG comes after them all
+                chains.append(f"{last}[{nov}:v]overlay=0:0,fps={fps}[v]")
+                _run(["-loop", "1", "-i", str(gfx / f"{b.visual}.png"), *ins,
+                      "-i", ov, "-filter_complex", ";".join(chains),
+                      "-map", "[v]", "-t", str(sd), "-an",
                       *config.encode_args(), "-r", str(fps), str(seg)])
             else:
                 vf = (f"[0:v]scale={int(W * 1.04)}:{int(H * 1.04)},"
