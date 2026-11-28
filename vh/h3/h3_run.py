@@ -426,7 +426,9 @@ def main():
                    help="i2v=첫프레임(fl2va) / ref2v,t2v=참조(ref2va)")
     p.add_argument("--image", help="첫 프레임 파일명 (input/ 기준). i2v 필수")
     p.add_argument("--last-image", help="마지막 프레임 (선택)")
-    p.add_argument("--prompt", help="--swap 을 쓰면 생략 가능 (저자 템플릿이 들어간다)")
+    p.add_argument("--prompt",
+                   help="프롬프트 본문, 또는 **- 를 주면 stdin 에서 읽는다**. "
+                        "--swap 을 쓰면 생략 가능 (저자 템플릿이 들어간다)")
     p.add_argument("--spec-prompt", action="store_true",
                    help="본문을 MiniMax 공식 형식으로 감싼다(정렬 지시 + 3필드). "
                         "실측에서 말 사이 바닥 소음과 배경 이탈이 줄었다(5쌍 중 4쌍). "
@@ -566,6 +568,16 @@ def main():
                    help="max 는 짧은 변 2048 로 정체성 보존이 좋지만 몇 배 느리다")
     p.add_argument("--spectrum", action="store_true", help="스텝 건너뛰기 가속 (steps>5일 때만)")
     a = p.parse_args()
+    # ★★★`--prompt -` 는 **stdin 에서 읽는다.** 이 두 줄이 vh/h3 로 옮기는
+    #   재작성에서 빠졌고, 그동안 호출자가 보낸 프롬프트는 통째로 사라진 채
+    #   모델이 **「-」 한 글자**를 받았다. 죽지 않는다는 것이 고약하다 — 조건
+    #   이미지만 보고 그럴듯한 영상을 만들어 내므로, 지시가 전부 무시된
+    #   결과물이 **성공처럼 보인다**(2026-11-28: 아이캐치 다섯 조각에 꽃과
+    #   부채가 생겼고, 프롬프트를 고쳐 가며 두 번을 더 태운 뒤에야 잡았다).
+    #   긴 프롬프트를 ssh 로 보낼 때 따옴표 이스케이프를 피하는 유일한 길이라
+    #   h3_scene_v2 가 이 경로만 쓴다.
+    if a.prompt == "-":
+        a.prompt = sys.stdin.read().strip()
 
     # 길이: --seconds 가 있으면 그걸로, 없으면 준 --length 를 17k+5 로 맞춘다.
     # 조용히 고치지 않는다 — 5.0초를 의도했는데 5.2초가 나오는 것은 알아야 할 일이다.
