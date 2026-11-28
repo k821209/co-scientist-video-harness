@@ -5,3 +5,6 @@ __pycache__/
 build/
 dist/
 out/
+
+# 훅의 기계별 패턴 목록 — 올리면 그 자체가 누설이다
+.githooks/patterns.local
