@@ -168,6 +168,68 @@ VAE_VIDEO = "minimax_h3_video_vae_int8_convrot.safetensors"
 VAE_AUDIO = "minimax_h3_audio_vae_fp32.safetensors"
 
 
+SPEC_SOUNDSCAPE_DEFAULT = ("Quiet room tone continues underneath throughout, with faint "
+                           "ambient hum and light fabric movement.")
+
+
+def spec_prompt(a):
+    """본문을 MiniMax 공식 프롬프트 형식으로 감싼다 (--spec-prompt).
+
+    출처: MiniMaxAI/MiniMax-H3 `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md`.
+    구조는 **정렬 지시 한 줄 + 빈 줄 + 세 필드**다:
+
+        For the target video, at 0.00 seconds into the target video,
+        <Picture 1> (from [Shot 1]) is fully referenced.
+
+        integrated_multimodal_description: [Shot 1] ...
+        overall_soundscape: ...
+        non_diegetic_music: ...
+
+    세 필드 중 우리에게 제일 아쉬웠던 것이 `non_diegetic_music` 이다. 맨몸 본문에는
+    **배경음악을 끌 자리가 없어** 모델이 알아서 깔고, 그게 대사와 싸운다. 앵커·뉴스
+    클립에는 거의 항상 `N/A` 가 맞다 — 그래서 --music 의 기본값이 N/A 다.
+
+    왜 기본이 아니라 플래그인가: 기존 호출들의 결과가 조용히 바뀌면 안 된다.
+
+    실측(2026-11-25, 분석 `h3-prompt-format`, 시드 다섯 쌍, 운영 i2v 경로
+    fl2va + TaoMate 3스텝, 1152x1024 73프레임):
+      · 말 사이 바닥 소음 RMS 중앙값 0.00339 -> 0.00158  (공식 쪽이 조용한 쌍 4/5)
+      · 레퍼런스 배경 이탈 중앙값      6.51 -> 5.02      (공식 쪽이 적은 쌍 4/5)
+      · 선명도·움직임은 차이 없음. 한국어 전사 10/10 정확 — 형식을 바꿔도 말은 안 상한다
+      · 비용: 프롬프트가 길어져 생성이 5~10초 늘어난다
+    두 지표 모두 **같은 시드에서만** 뒤집혔다. 4/5 는 부호검정 p 약 0.19 이므로
+    '확정'이 아니라 '유력'이다. 효과 크기와 방향 일치가 채택 근거다.
+
+    ★배경에 글자·숫자가 구워지는 인공물은 이것으로 안 고쳐진다. 같은 실험에서
+      맨몸 1/6 · 공식 0/5 로 차이를 못 보였다(Fisher p 약 1.0). 첫 한 쌍만 보고
+      "공식 형식이 고친다"고 쓸 뻔했다 — 원인은 다른 데 있다.
+
+    ★ref2v 에는 정렬 지시를 붙이지 않는다. 가이드가 다루는 과제는 T2VA/I2VA/
+      FL2VA/L2VA 넷뿐이고 ref2va(정체성 참조)는 그중에 없다. 없는 문장을 지어내느니
+      세 필드만 쓴다.
+    """
+    body = (a.prompt or "").strip()
+    if "integrated_multimodal_description:" in body:
+        return a.prompt                      # 이미 공식 형식 — 두 번 감싸지 않는다
+    if not body.startswith("[Shot"):
+        body = "[Shot 1] " + body
+
+    head = ""
+    if a.mode == "i2v":
+        if a.last_image:                     # FL2VA — 첫·끝 두 장
+            head = ("How the reference pictures align with the target video - "
+                    "Picture 1 (from Shot 1) aligns with the 0.00-second mark of the "
+                    "target video; Picture 2 (from Shot 1) aligns with the "
+                    "%.2f-second mark of the target video.\n\n" % (a.length / 24.0))
+        else:                                # I2VA — 첫 장만
+            head = ("For the target video, at 0.00 seconds into the target video, "
+                    "<Picture 1> (from [Shot 1]) is fully referenced.\n\n")
+
+    return ("%sintegrated_multimodal_description: %s\n\n"
+            "overall_soundscape: %s\n\n"
+            "non_diegetic_music: %s" % (head, body, a.soundscape.strip(), a.music.strip()))
+
+
 def build(a):
     i2v = a.mode == "i2v"
     dit = getattr(a, "dit", None) or (DIT_I2V if i2v else DIT_REF)
@@ -365,6 +427,16 @@ def main():
     p.add_argument("--image", help="첫 프레임 파일명 (input/ 기준). i2v 필수")
     p.add_argument("--last-image", help="마지막 프레임 (선택)")
     p.add_argument("--prompt", help="--swap 을 쓰면 생략 가능 (저자 템플릿이 들어간다)")
+    p.add_argument("--spec-prompt", action="store_true",
+                   help="본문을 MiniMax 공식 형식으로 감싼다(정렬 지시 + 3필드). "
+                        "실측에서 말 사이 바닥 소음과 배경 이탈이 줄었다(5쌍 중 4쌍). "
+                        "자세한 근거는 spec_prompt() 주석")
+    p.add_argument("--soundscape", default=SPEC_SOUNDSCAPE_DEFAULT,
+                   help="--spec-prompt 의 overall_soundscape. 환경음·동작음·비언어 인간음만. "
+                        "대사와 디제틱 음악은 본문에 쓴다. 완전 무음이면 N/A")
+    p.add_argument("--music", default="N/A",
+                   help="--spec-prompt 의 non_diegetic_music(관객만 듣는 배경음악). "
+                        "기본 N/A — 앵커·뉴스에는 거의 항상 이쪽이 맞다")
     p.add_argument("--out", default="h3_out")
     p.add_argument("--w", type=int, default=768)
     p.add_argument("--h", type=int, default=1024, help="세로 3:4=1024, 9:16=1344, 1:1=768")
@@ -607,6 +679,10 @@ def main():
     if a.no_lora and a.steps == 4:
         a.steps = 20
         print("--no-lora 이므로 steps를 20으로 조정", file=sys.stderr)
+
+    if a.spec_prompt:
+        a.prompt = spec_prompt(a)
+        print("[spec] 공식 형식으로 감쌌다 (music=%r)" % a.music, file=sys.stderr)
 
     wf = build(a)
     print(f"[{a.mode}] {a.w}x{a.h} {a.length}f {a.steps}steps "
